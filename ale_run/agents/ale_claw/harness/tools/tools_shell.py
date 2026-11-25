@@ -35,9 +35,10 @@ Key difference from OpenClaw:
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import time
-from typing import TYPE_CHECKING, Optional, Union
+from typing import TYPE_CHECKING, Any, Optional, Union
 
 from agent.tools.base import BaseTool, register_tool
 
@@ -113,6 +114,44 @@ def _resolve_timeout(raw: object, default: int) -> int:
     if clamped > _MAX_TIMEOUT_SECONDS:
         return _MAX_TIMEOUT_SECONDS
     return clamped
+
+
+def _run_command_supports_timeout(interface: Any) -> bool:
+    """Return True if the underlying ``interface.run_command`` accepts ``timeout``.
+
+    Unwraps ``cua-computer`` proxy wrappers (such as ``OtelInterfaceWrapper`` and
+    ``TracingInterfaceWrapper``) via ``_original_interface`` before inspecting
+    the signature. Those wrappers expose ``async def (*args, **kwargs)``, which
+    defers ``TypeError`` for unsupported kwargs until the returned coroutine is
+    awaited.
+    """
+    target = interface
+    seen: set[int] = set()
+    for _ in range(8):
+        if id(target) in seen:
+            break
+        seen.add(id(target))
+        target_dict = getattr(target, "__dict__", None)
+        if not isinstance(target_dict, dict):
+            break
+        original = target_dict.get("_original_interface")
+        if original is None:
+            break
+        target = original
+
+    run_command = getattr(target, "run_command", None)
+    if run_command is None or not callable(run_command):
+        return False
+    try:
+        sig = inspect.signature(run_command)
+    except (TypeError, ValueError):
+        return False
+    if "timeout" in sig.parameters:
+        return True
+    return any(
+        param.kind == inspect.Parameter.VAR_KEYWORD
+        for param in sig.parameters.values()
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -213,6 +252,28 @@ class ExecTool(BaseTool):
             f"exec tool failure for {command!r}",
         )
 
+    async def _invoke_run_command(
+        self,
+        wrapped: str,
+        timeout_seconds: int,
+    ) -> Any:
+        """Invoke ``self.interface.run_command`` with optional ``timeout``."""
+        if _run_command_supports_timeout(self.interface):
+            try:
+                return await asyncio.wait_for(
+                    self.interface.run_command(
+                        wrapped, timeout=timeout_seconds
+                    ),
+                    timeout=timeout_seconds + 15,
+                )
+            except TypeError as exc:
+                if "timeout" not in str(exc):
+                    raise
+        return await asyncio.wait_for(
+            self.interface.run_command(wrapped),
+            timeout=timeout_seconds,
+        )
+
     async def _execute(
         self,
         command: str,
@@ -222,18 +283,7 @@ class ExecTool(BaseTool):
         wrapped = _wrap_with_cwd(command, cwd)
         t0 = time.monotonic()
         try:
-            try:
-                coro = self.interface.run_command(
-                    wrapped, timeout=timeout_seconds
-                )
-                wait_timeout = timeout_seconds + 15
-            except TypeError:
-                coro = self.interface.run_command(wrapped)
-                wait_timeout = timeout_seconds
-            result = await asyncio.wait_for(
-                coro,
-                timeout=wait_timeout,
-            )
+            result = await self._invoke_run_command(wrapped, timeout_seconds)
         except asyncio.TimeoutError:
             duration_ms = int((time.monotonic() - t0) * 1000)
             return {
