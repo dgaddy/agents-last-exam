@@ -163,6 +163,18 @@ class HostBackend(FilesystemBackend):
             candidate = candidate_input.resolve()
         else:
             candidate = (self.root / candidate_input).resolve()
+            # Handle paths returned by memory_search (e.g. "tasks/<task_id>/TASK_MEMORY.md")
+            # when HostBackend is already rooted at ".../tasks/<task_id>".
+            if not candidate.exists() and len(self.root.parts) >= 2:
+                root_suffix = Path(self.root.parts[-2]) / self.root.parts[-1]
+                try:
+                    stripped = candidate_input.relative_to(root_suffix)
+                except ValueError:
+                    stripped = None
+                if stripped is not None:
+                    alt = (self.root / stripped).resolve()
+                    if alt == self.root or str(alt).startswith(str(self.root) + os.sep):
+                        candidate = alt
 
         root_str = str(self.root)
         cand_str = str(candidate)

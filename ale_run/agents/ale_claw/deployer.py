@@ -257,9 +257,12 @@ class AleClawDeployer(BaseAgentDeployer):
             api_key=cfg.api_key,
             api_base=cfg.base_url,
         )
-        if cfg.disabled_tools:
-            tools = [t for t in tools if getattr(t, "name", "") not in cfg.disabled_tools]
-            logger.info("ale-claw: disabled_tools=%s", cfg.disabled_tools)
+        effective_disabled = set(cfg.disabled_tools or ())
+        if not os.environ.get("BRAVE_API_KEY", "").strip():
+            effective_disabled.add("web_search")
+        if effective_disabled:
+            tools = [t for t in tools if getattr(t, "name", "") not in effective_disabled]
+            logger.info("ale-claw: disabled_tools=%s", sorted(effective_disabled))
         tool_summaries = get_tool_summaries(tools)
 
         # ---- 7. System prompt + AGENTS.md + TASK_MEMORY.md context ----
@@ -352,6 +355,8 @@ class AleClawDeployer(BaseAgentDeployer):
             "[Thought-only turn",
             "[Model returned no output parts",
             "[Model response blocked by safety filter",
+            "call:default_api:",
+            "<tool_call>",
         )
 
         def _classify_yield(output_items: list[dict[str, Any]]) -> str:

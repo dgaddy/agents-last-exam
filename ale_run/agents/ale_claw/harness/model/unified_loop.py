@@ -663,11 +663,24 @@ def _convert_response_to_output(response: Any) -> Dict[str, Any]:
             "role": "assistant",
             "content": [{"type": "output_text", "text": placeholder}],
         })
+    choice_psf = getattr(choice, "provider_specific_fields", None)
+    if not isinstance(choice_psf, dict):
+        choice_psf = {}
+    native_finish_reason = str(
+        choice_psf.get("native_finish_reason")
+        or choice_psf.get("finish_reason")
+        or ""
+    ).lower()
     malformed_msg = getattr(_builtins, "_malformed_fc_cache", {}).pop(
         _threading.get_ident(), None
     )
+    empty_finish_reason = getattr(_builtins, "_empty_finish_reason_cache", {}).pop(
+        _threading.get_ident(), None
+    )
     is_malformed = (
-        finish_reason == "malformed_function_call" or malformed_msg is not None
+        finish_reason == "malformed_function_call"
+        or native_finish_reason == "malformed_function_call"
+        or malformed_msg is not None
     )
     res_dict: Dict[str, Any] = {
         "output": output_items,
@@ -680,6 +693,8 @@ def _convert_response_to_output(response: Any) -> Dict[str, Any]:
     }
     if malformed_msg:
         res_dict["malformed_finish_message"] = malformed_msg
+    if empty_finish_reason:
+        res_dict["empty_finish_reason"] = empty_finish_reason
     return res_dict
 
 

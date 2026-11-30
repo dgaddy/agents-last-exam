@@ -600,14 +600,62 @@ class OpenClawComputerAgent(ComputerAgent):
                     f"and could not be parsed "
                     f"(finishReason=MALFORMED_FUNCTION_CALL: {finish_msg}). "
                     f"Because it could not be parsed, no tool was executed. "
-                    f"Please retry by emitting a properly formatted tool call."
+                    f"Please retry by emitting a properly formatted tool call "
+                    f"(if writing a large script or command, write a file in "
+                    f"smaller pieces or simplify quoting)."
                 )
             else:
-                nudge_text = (
-                    "Please continue: emit your next tool call to make "
-                    "progress, or output the DONE marker if the task is "
-                    "complete."
+                assistant_texts: List[str] = []
+                for item in output_items:
+                    if not isinstance(item, dict) or item.get("type") != "message":
+                        continue
+                    if item.get("role", "assistant") != "assistant":
+                        continue
+                    c = item.get("content", "")
+                    if isinstance(c, str):
+                        assistant_texts.append(c)
+                    elif isinstance(c, list):
+                        for b in c:
+                            if isinstance(b, dict) and b.get("text"):
+                                assistant_texts.append(str(b["text"]))
+                joined_assistant = "\n".join(assistant_texts).strip()
+                leaked_raw_fc = (
+                    joined_assistant.startswith("call:default_api:")
+                    or joined_assistant.startswith("<tool_call>")
+                    or "\ncall:default_api:" in joined_assistant
                 )
+                empty_fr = str(result.get("empty_finish_reason") or "").strip()
+                if leaked_raw_fc:
+                    nudge_text = (
+                        "[Tool Call Error] Your previous output emitted raw "
+                        "tool-call syntax as plain text (e.g. "
+                        "'call:default_api:...') instead of invoking the "
+                        "structured function-calling interface, so NO tool was "
+                        "executed. Do NOT write tool calls as plain text — "
+                        "invoke the tool via a structured function call."
+                    )
+                elif finish_reason_str in ("length", "max_tokens"):
+                    nudge_text = (
+                        "[Output Truncated] Your previous turn hit the maximum "
+                        "output token limit (finishReason=MAX_TOKENS) before "
+                        "emitting a tool call or DONE. Keep your reasoning "
+                        "concise and emit your next structured tool call "
+                        "(write/edit large files in smaller chunks if needed)."
+                    )
+                elif empty_fr:
+                    nudge_text = (
+                        f"[Empty Model Response] The model returned no output "
+                        f"parts (finishReason={empty_fr}), so no tool was "
+                        f"executed. Please emit your next structured tool call "
+                        f"to make progress, or output the DONE marker if the "
+                        f"task is complete."
+                    )
+                else:
+                    nudge_text = (
+                        "Please continue: emit your next tool call to make "
+                        "progress, or output the DONE marker if the task is "
+                        "complete."
+                    )
             new_items.append({"role": "user", "content": nudge_text})
             self.session_mgr.append_message("user", nudge_text)
         elif is_malformed:

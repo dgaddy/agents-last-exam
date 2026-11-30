@@ -35,8 +35,11 @@ Key difference from OpenClaw:
 from __future__ import annotations
 
 import asyncio
+from dataclasses import dataclass
 import inspect
+import json
 import logging
+import shlex
 import time
 from typing import TYPE_CHECKING, Any, Optional, Union
 
@@ -59,6 +62,21 @@ _DEFAULT_MAX_OUTPUT_CHARS = 200_000
 _DEFAULT_TIMEOUT_SECONDS = 120
 _MIN_TIMEOUT_SECONDS = 1
 _MAX_TIMEOUT_SECONDS = 600
+_CONNECT_RETRY_DELAYS = (1.0, 2.0)
+_TIMEOUT_CLEANUP_HINT = (
+    "if cleaning up, inspect and kill only the specific PID — never run "
+    "blanket killall/pkill/taskkill on python, because the VM control server "
+    "runs on Python"
+)
+
+
+@dataclass
+class _RestCommandResult:
+    """Minimal CommandResult-compatible return value for direct REST calls."""
+
+    stdout: str
+    stderr: str
+    returncode: int
 
 
 # ---------------------------------------------------------------------------
@@ -87,16 +105,18 @@ def _wrap_with_cwd(command: str, cwd: Optional[str]) -> str:
     """Prefix a ``cd`` to bind the command to a working directory.
 
     Windows-style ``cwd`` → ``cd /d "<cwd>" && <cmd>`` (cmd.exe supports
-    ``/d`` for cross-drive changes). POSIX-style ``cwd`` → ``cd "<cwd>" && <cmd>``.
+    ``/d`` for cross-drive changes). POSIX-style ``cwd`` →
+    ``cd <shlex.quote(cwd)> || exit 1\\n<cmd>`` so multi-line scripts,
+    heredocs, and backgrounded commands all execute inside ``cwd``.
     Returns ``command`` unchanged when ``cwd`` is ``None`` or empty.
     """
     if not cwd:
         return command
-    # Escape embedded double-quotes so cmd.exe/sh don't mis-parse the prefix.
-    safe_cwd = cwd.replace('"', '\\"')
     if _is_windows_path(cwd):
+        # Escape embedded double-quotes so cmd.exe doesn't mis-parse the prefix.
+        safe_cwd = cwd.replace('"', '\\"')
         return f'cd /d "{safe_cwd}" && {command}'
-    return f'cd "{safe_cwd}" && {command}'
+    return f"cd {shlex.quote(cwd)} || exit 1\n{command}"
 
 
 def _resolve_timeout(raw: object, default: int) -> int:
@@ -116,15 +136,8 @@ def _resolve_timeout(raw: object, default: int) -> int:
     return clamped
 
 
-def _run_command_supports_timeout(interface: Any) -> bool:
-    """Return True if the underlying ``interface.run_command`` accepts ``timeout``.
-
-    Unwraps ``cua-computer`` proxy wrappers (such as ``OtelInterfaceWrapper`` and
-    ``TracingInterfaceWrapper``) via ``_original_interface`` before inspecting
-    the signature. Those wrappers expose ``async def (*args, **kwargs)``, which
-    defers ``TypeError`` for unsupported kwargs until the returned coroutine is
-    awaited.
-    """
+def _unwrap_interface(interface: Any) -> Any:
+    """Unwrap ``cua-computer`` proxy wrappers via ``_original_interface``."""
     target = interface
     seen: set[int] = set()
     for _ in range(8):
@@ -138,7 +151,19 @@ def _run_command_supports_timeout(interface: Any) -> bool:
         if original is None:
             break
         target = original
+    return target
 
+
+def _run_command_supports_timeout(interface: Any) -> bool:
+    """Return True if the underlying ``interface.run_command`` accepts ``timeout``.
+
+    Unwraps ``cua-computer`` proxy wrappers (such as ``OtelInterfaceWrapper`` and
+    ``TracingInterfaceWrapper``) via ``_original_interface`` before inspecting
+    the signature. Those wrappers expose ``async def (*args, **kwargs)``, which
+    defers ``TypeError`` for unsupported kwargs until the returned coroutine is
+    awaited.
+    """
+    target = _unwrap_interface(interface)
     run_command = getattr(target, "run_command", None)
     if run_command is None or not callable(run_command):
         return False
@@ -152,6 +177,149 @@ def _run_command_supports_timeout(interface: Any) -> bool:
         param.kind == inspect.Parameter.VAR_KEYWORD
         for param in sig.parameters.values()
     )
+
+
+def _parse_sse_json_response(response_text: str) -> Optional[dict[str, Any]]:
+    """Extract the JSON payload from a CUA computer-server SSE response."""
+    cleaned = response_text.lstrip("\ufeff").strip()
+    if not cleaned:
+        return None
+    parsed: Optional[dict[str, Any]] = None
+    for raw_line in cleaned.splitlines():
+        line = raw_line.strip()
+        if line.startswith("data:"):
+            payload = line[5:].lstrip("\ufeff").strip()
+            if not payload:
+                continue
+            try:
+                obj = json.loads(payload)
+                if isinstance(obj, dict):
+                    parsed = obj
+            except json.JSONDecodeError:
+                continue
+    if parsed is not None:
+        return parsed
+    try:
+        obj = json.loads(cleaned)
+        if isinstance(obj, dict):
+            return obj
+    except json.JSONDecodeError:
+        pass
+    return None
+
+
+def _can_use_direct_rest(interface: Any) -> bool:
+    """Return True for an unpatched REST-capable CUA GenericComputerInterface."""
+    target = _unwrap_interface(interface)
+    rest_uri = getattr(target, "rest_uri", None)
+    return (
+        isinstance(rest_uri, str)
+        and (rest_uri.startswith("http://") or rest_uri.startswith("https://"))
+        and callable(getattr(target, "_send_command_rest", None))
+    )
+
+
+async def _invoke_rest_run_command(
+    target: Any,
+    wrapped: str,
+    timeout_seconds: int,
+) -> _RestCommandResult:
+    """Run ``run_command`` directly over HTTP with explicit timeout and no WS retry.
+
+    Avoids ``aiohttp``'s 300s default ``ClientTimeout`` and prevents silent
+    WebSocket fallback/re-execution of non-idempotent shell commands when a
+    long command runs past 300s or disconnects mid-flight.
+    """
+    import aiohttp
+
+    headers = {"Content-Type": "application/json"}
+    try:
+        from core.http import cua_version_headers  # type: ignore[import-not-found]
+        headers.update(cua_version_headers())
+    except Exception:  # noqa: BLE001
+        pass
+    api_key = getattr(target, "api_key", None)
+    vm_name = getattr(target, "vm_name", None)
+    if isinstance(api_key, str) and api_key:
+        headers["X-API-Key"] = api_key
+    if isinstance(vm_name, str) and vm_name:
+        headers["X-Container-Name"] = vm_name
+
+    payload = {"command": "run_command", "params": {"command": wrapped}}
+    deadline = time.monotonic() + float(timeout_seconds)
+
+    for attempt in range(len(_CONNECT_RETRY_DELAYS) + 1):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise asyncio.TimeoutError(
+                f"exec timed out after {timeout_seconds}s"
+            )
+        client_timeout = aiohttp.ClientTimeout(
+            total=remaining,
+            sock_connect=min(30.0, remaining),
+        )
+        try:
+            async with aiohttp.ClientSession(timeout=client_timeout) as session:
+                async with session.post(
+                    target.rest_uri, json=payload, headers=headers
+                ) as response:
+                    body = await response.text()
+                    if response.status >= 400:
+                        raise RuntimeError(
+                            f"VM control server HTTP {response.status}: "
+                            f"{body.strip()[:300]}"
+                        )
+                    data = _parse_sse_json_response(body)
+                    if data is None:
+                        raise RuntimeError(
+                            f"Server returned malformed response: "
+                            f"{body.strip()[:300]}"
+                        )
+                    if not data.get("success", False):
+                        err = data.get("error") or "Failed to run command"
+                        msg = data.get("message")
+                        detail = f"{err}: {msg}" if msg else str(err)
+                        raise RuntimeError(detail)
+                    raw_rc = data.get("return_code")
+                    if raw_rc is None:
+                        raw_rc = data.get("returncode", 0)
+                    return _RestCommandResult(
+                        stdout=data.get("stdout", "") or "",
+                        stderr=data.get("stderr", "") or "",
+                        returncode=0 if raw_rc is None else int(raw_rc),
+                    )
+        except asyncio.TimeoutError:
+            raise
+        except aiohttp.ClientConnectorError as exc:
+            # Connection failed before the HTTP request was sent — safe to retry.
+            if attempt >= len(_CONNECT_RETRY_DELAYS):
+                raise RuntimeError(
+                    f"Connection refused by VM control server: {exc}"
+                ) from exc
+            delay = min(
+                _CONNECT_RETRY_DELAYS[attempt],
+                max(0.0, deadline - time.monotonic() - 0.5),
+            )
+            if delay <= 0:
+                raise asyncio.TimeoutError(
+                    f"exec timed out after {timeout_seconds}s"
+                ) from exc
+            logger.warning(
+                "exec: VM control server connect failed (attempt %d/%d), "
+                "retrying in %.1fs: %s",
+                attempt + 1,
+                len(_CONNECT_RETRY_DELAYS) + 1,
+                delay,
+                exc,
+            )
+            await asyncio.sleep(delay)
+        except aiohttp.ClientError as exc:
+            # Request may have already started on the VM — do NOT retry.
+            raise RuntimeError(
+                f"Connection lost during command: {exc}"
+            ) from exc
+
+    raise RuntimeError("Connection refused by VM control server")
 
 
 # ---------------------------------------------------------------------------
@@ -257,7 +425,7 @@ class ExecTool(BaseTool):
         wrapped: str,
         timeout_seconds: int,
     ) -> Any:
-        """Invoke ``self.interface.run_command`` with optional ``timeout``."""
+        """Invoke ``self.interface.run_command`` with safe timeout handling."""
         if _run_command_supports_timeout(self.interface):
             try:
                 return await asyncio.wait_for(
@@ -269,6 +437,15 @@ class ExecTool(BaseTool):
             except TypeError as exc:
                 if "timeout" not in str(exc):
                     raise
+        if _can_use_direct_rest(self.interface):
+            return await asyncio.wait_for(
+                _invoke_rest_run_command(
+                    _unwrap_interface(self.interface),
+                    wrapped,
+                    timeout_seconds,
+                ),
+                timeout=timeout_seconds + 5,
+            )
         return await asyncio.wait_for(
             self.interface.run_command(wrapped),
             timeout=timeout_seconds,
@@ -284,14 +461,15 @@ class ExecTool(BaseTool):
         t0 = time.monotonic()
         try:
             result = await self._invoke_run_command(wrapped, timeout_seconds)
-        except asyncio.TimeoutError:
+        except TimeoutError:
             duration_ms = int((time.monotonic() - t0) * 1000)
             return {
                 "success": False,
                 "status": "failed",
                 "error": (
                     f"Error: exec timed out after {timeout_seconds}s "
-                    "(VM-side process may still be running)"
+                    f"(VM-side process may still be running; "
+                    f"{_TIMEOUT_CLEANUP_HINT})"
                 ),
                 "timed_out": True,
                 "duration_ms": duration_ms,
@@ -299,16 +477,39 @@ class ExecTool(BaseTool):
             }
         except RuntimeError as e:
             err_str = str(e)
-            if "timed out" in err_str.lower() or "aborted" in err_str.lower():
-                duration_ms = int((time.monotonic() - t0) * 1000)
+            err_lower = err_str.lower()
+            duration_ms = int((time.monotonic() - t0) * 1000)
+            if (
+                "timed out" in err_lower
+                or "timeout" in err_lower
+                or "aborted" in err_lower
+            ):
                 return {
                     "success": False,
                     "status": "failed",
                     "error": (
                         f"Error: exec timed out after {timeout_seconds}s "
-                        f"({err_str})"
+                        f"({err_str}; {_TIMEOUT_CLEANUP_HINT})"
                     ),
                     "timed_out": True,
+                    "duration_ms": duration_ms,
+                    "cwd": cwd,
+                }
+            if (
+                "request failed" in err_lower
+                or "connection lost" in err_lower
+                or "connection refused" in err_lower
+            ):
+                return {
+                    "success": False,
+                    "status": "failed",
+                    "error": (
+                        f"Error: VM control server connection failed "
+                        f"({err_str}). The server may be restarting or busy "
+                        "— wait briefly and inspect VM process state before "
+                        "retrying; never run blanket killall/pkill/taskkill "
+                        "on python."
+                    ),
                     "duration_ms": duration_ms,
                     "cwd": cwd,
                 }
@@ -317,7 +518,10 @@ class ExecTool(BaseTool):
         duration_ms = int((time.monotonic() - t0) * 1000)
         stdout_raw = getattr(result, "stdout", "") or ""
         stderr_raw = getattr(result, "stderr", "") or ""
-        exit_code = getattr(result, "returncode", 0) or 0
+        raw_rc = getattr(result, "returncode", None)
+        if raw_rc is None:
+            raw_rc = getattr(result, "return_code", 0)
+        exit_code = 0 if raw_rc is None else int(raw_rc)
 
         stdout, out_truncated = _truncate_middle(stdout_raw, self.max_output_chars)
         stderr, err_truncated = _truncate_middle(stderr_raw, self.max_output_chars)

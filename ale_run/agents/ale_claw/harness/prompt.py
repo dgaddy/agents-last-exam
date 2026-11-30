@@ -268,9 +268,24 @@ class PromptBuilder:
                 "inside the task workspace (bounded by TASK_CATEGORY / TASK_TAG)."
             ),
             (
-                "- `timeout` bounds the **client-side** wait only; on expiry "
-                "the VM-side process may keep running. Keep timeouts tight "
-                "(default 60s, max 300s)."
+                "- `timeout` bounds the **client-side** wait (default 120s, "
+                "max 600s); pass an explicit `timeout` for slow commands. "
+                "On expiry the VM-side process may keep running."
+            ),
+            (
+                "- For jobs expected to take longer than 600s, detach with "
+                "closed stdio so `exec` returns immediately, then check logs "
+                "periodically: on Linux use "
+                "`nohup <cmd> </dev/null >out.log 2>&1 &`; on Windows use "
+                "`cmd /c start \"\" /b cmd /c \"<cmd> > out.log 2>&1 < NUL\"` "
+                "(avoid PowerShell `Start-Process -RedirectStandardOutput`, "
+                "which inherits parent pipe handles and blocks `exec`)."
+            ),
+            (
+                "- Never run blanket `killall python`, `pkill -f python`, or "
+                "`taskkill /F /IM python.exe` — the VM control server itself "
+                "runs on Python. Always inspect PIDs first and terminate only "
+                "the specific target PID."
             ),
             (
                 "- On Windows prefer direct executables (`dir`, `type`, "

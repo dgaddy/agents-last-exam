@@ -298,22 +298,59 @@ class ReadFileTool(BaseTool):
         backend: FilesystemBackend,
         path: str,
     ) -> dict:
-        encoding = params.get("encoding") or "utf-8"
+        explicit_encoding = params.get("encoding")
+        encoding = explicit_encoding or "utf-8"
         try:
             raw_bytes = await backend.read_bytes(path)
+        except IsADirectoryError as e:
+            hint = ""
+            try:
+                from pathlib import Path as _Path
+                p = _Path(path)
+                if p.is_dir():
+                    entries = sorted(
+                        (child.name + ("/" if child.is_dir() else ""))
+                        for child in p.iterdir()
+                    )[:30]
+                    if entries:
+                        hint = f" Entries in directory: {', '.join(entries)}."
+            except OSError:
+                pass
+            return {"success": False, "error": f"Error: could not read file: {path} — {e}.{hint}"}
         except Exception as e:  # noqa: BLE001
             return {"success": False, "error": f"Error: could not read file: {path} — {e}"}
 
+        used_fallback_encoding: Optional[str] = None
         try:
             text = raw_bytes.decode(encoding)
         except UnicodeDecodeError:
-            return {
-                "success": False,
-                "error": (
-                    f"Error: file is not {encoding} text ({path}) — use analyze_image "
-                    "for images or pass encoding='<other>'."
-                ),
-            }
+            # When the caller left encoding at default utf-8, tolerate single-byte
+            # legacy text files (e.g. cp1252 schematics or logs containing 'µ' / 0xb5)
+            # as long as the header contains no NUL or non-text control bytes (so binary
+            # files like .pt/.dat/.exe are still strictly rejected).
+            sample = raw_bytes[:8192]
+            looks_like_text = (
+                not explicit_encoding
+                and b"\x00" not in sample
+                and not any(b < 9 or (14 <= b < 32 and b != 27) for b in sample)
+            )
+            if looks_like_text:
+                try:
+                    text = raw_bytes.decode("cp1252")
+                    encoding = "cp1252"
+                    used_fallback_encoding = "cp1252"
+                except UnicodeDecodeError:
+                    text = None
+            else:
+                text = None
+            if text is None:
+                return {
+                    "success": False,
+                    "error": (
+                        f"Error: file is not {encoding} text ({path}) — use analyze_image "
+                        "for images or pass encoding='<other>'."
+                    ),
+                }
 
         lines = text.split("\n")
         total_lines = len(lines)
@@ -345,13 +382,16 @@ class ReadFileTool(BaseTool):
             sliced = lines[start:end]
             truncated = end < total_lines
             content = "\n".join(sliced)
-            return {
+            res: dict[str, Any] = {
                 "success": True,
                 "content": content,
                 "truncated": truncated,
                 "total_lines": total_lines,
                 "next_offset": (end + 1) if truncated else None,
             }
+            if used_fallback_encoding:
+                res["encoding"] = used_fallback_encoding
+            return res
 
         # Adaptive byte-paging: accumulate lines from offset until cap reached
         cap = _resolve_adaptive_read_max_bytes(self.context_window_tokens)
@@ -379,13 +419,16 @@ class ReadFileTool(BaseTool):
                 f"{content}\n\n[Read output capped at {_format_bytes(cap)} "
                 f"for this call. Use offset={next_offset} to continue.]"
             )
-        return {
+        res = {
             "success": True,
             "content": content,
             "truncated": truncated,
             "total_lines": total_lines,
             "next_offset": next_offset,
         }
+        if used_fallback_encoding:
+            res["encoding"] = used_fallback_encoding
+        return res
 
 
 # ---------------------------------------------------------------------------

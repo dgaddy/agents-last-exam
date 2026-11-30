@@ -135,6 +135,33 @@ class MemoryStore:
         except (OSError, UnicodeDecodeError):
             return ""
 
+    def resolve_memory_path(self, relative_path: str) -> Path | None:
+        """Resolve a memory file path safely against ``base_dir`` or ``task_dir``.
+
+        Accepts both ``tasks/<task_id>/TASK_MEMORY.md`` (returned by
+        ``memory_search``) and task-local paths like ``TASK_MEMORY.md`` or
+        ``memory/session-001.md`` (matching ``AGENTS.md`` and ``write(target='host')``).
+
+        Returns ``None`` if the path escapes the allowed directories (traversal
+        or absolute path).
+        """
+        if not relative_path or Path(relative_path).is_absolute():
+            return None
+        base_root = self.base_dir.resolve()
+        task_root = self.task_dir.resolve()
+
+        base_cand = (base_root / relative_path).resolve()
+        if not base_cand.is_relative_to(base_root):
+            return None
+        if base_cand.is_file():
+            return base_cand
+
+        task_cand = (task_root / relative_path).resolve()
+        if task_cand.is_relative_to(task_root) and task_cand.is_file():
+            return task_cand
+
+        return base_cand
+
     def read_file(
         self,
         relative_path: str,
@@ -144,15 +171,17 @@ class MemoryStore:
         """Read content from a file with optional line range.
 
         Args:
-            relative_path: Path relative to base_dir.
+            relative_path: Path relative to ``base_dir`` (e.g.
+                ``tasks/<task_id>/TASK_MEMORY.md``) or ``task_dir`` (e.g.
+                ``TASK_MEMORY.md``, ``memory/session-001.md``).
             start_line: 1-based start line (default 1).
             end_line: 1-based end line inclusive (default: read to end).
 
         Returns:
             File content as string. Empty string if file doesn't exist.
         """
-        file_path = self.base_dir / relative_path
-        if not file_path.exists():
+        file_path = self.resolve_memory_path(relative_path)
+        if file_path is None or not file_path.is_file():
             return ""
 
         try:
@@ -336,8 +365,9 @@ class MemoryGetTool(BaseTool):
                     "type": "string",
                     "description": (
                         "Relative path to the memory file "
-                        "(e.g. 'tasks/my_task/TASK_MEMORY.md' or "
-                        "'tasks/my_task/memory/session-001.md')."
+                        "(e.g. 'TASK_MEMORY.md', 'memory/session-001.md', or "
+                        "a path returned by memory_search such as "
+                        "'tasks/<task_id>/TASK_MEMORY.md')."
                     ),
                 },
                 "from": {
@@ -360,9 +390,10 @@ class MemoryGetTool(BaseTool):
         # Security: reject path traversal and absolute paths. Compare by path
         # components (is_relative_to), not string prefix — a string prefix test
         # accepts a sibling like ``<base>-evil`` whose path string starts with
-        # ``<base>``.
-        resolved = (self.store.base_dir / file_path).resolve()
-        if not resolved.is_relative_to(self.store.base_dir.resolve()):
+        # ``<base>``. Accepts both base_dir-relative (tasks/<id>/...) and
+        # task_dir-relative (TASK_MEMORY.md, memory/session-001.md) paths.
+        resolved = self.store.resolve_memory_path(file_path)
+        if resolved is None:
             return "Error: path traversal is not allowed. Use a relative path within memory."
 
         # Only allow .md files
@@ -377,6 +408,13 @@ class MemoryGetTool(BaseTool):
         content = self.store.read_file(file_path, start_line=start_line, end_line=end_line)
 
         if not content:
+            available = []
+            if (self.store.task_dir / self.store.TASK_MEMORY_FILE).is_file():
+                available.append(self.store.TASK_MEMORY_FILE)
+            for sfile in sorted(self.store.memory_dir.glob("session-*.md")) if self.store.memory_dir.is_dir() else []:
+                available.append(f"{self.store.MEMORY_SUBDIR}/{sfile.name}")
+            if available:
+                return f"File '{file_path}' not found or empty. Available memory files: {', '.join(available)}."
             return f"File '{file_path}' not found or empty."
 
         return content
