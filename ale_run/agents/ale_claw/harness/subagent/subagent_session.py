@@ -344,10 +344,18 @@ class GeneralSubagentSession:
                     continue
                 raise
 
-            # 4. Usage accumulation.
+            # 4. Usage accumulation + authoritative API prompt size feedback.
             resp_usage = getattr(response, "usage", None)
             hidden = getattr(response, "_hidden_params", None) or {}
             self.usage.add(resp_usage, hidden.get("response_cost"))
+            prompt_tokens = (
+                resp_usage.get("prompt_tokens") or resp_usage.get("input_tokens")
+                if isinstance(resp_usage, dict)
+                else getattr(resp_usage, "prompt_tokens", None)
+                or getattr(resp_usage, "input_tokens", None)
+            )
+            if isinstance(prompt_tokens, (int, float)) and prompt_tokens > 0:
+                await self.overflow_cb.on_usage({"prompt_tokens": int(prompt_tokens)})
 
             choice = response.choices[0]
             assistant_content = choice.message.content or ""
