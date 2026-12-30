@@ -361,7 +361,12 @@ class CodexDeployer(BaseAgentDeployer):
         # AbsolutePathBuf). The content travelled here in the serialized config
         # (cfg.model_catalog_content), already sanitised host-side.
         home = os.path.expanduser("~")
-        codex_config_dir = os.path.join(home, ".codex")
+        work_dir = self.executor.work_dir if self.executor is not None else None
+        codex_config_dir = (
+            os.path.abspath(os.path.join(str(work_dir), ".codex"))
+            if work_dir
+            else os.path.join(home, ".codex")
+        )
         os.makedirs(codex_config_dir, exist_ok=True)
         if cfg.model_catalog_content:
             catalog_path = os.path.join(codex_config_dir, "model_catalog.json")
@@ -385,7 +390,6 @@ class CodexDeployer(BaseAgentDeployer):
         )
         config_toml += (
             "[mcp_servers.cua]\n"
-            'type = "stdio"\n'
             f'command = "{node_exe}"\n'
             f'args = ["{mcp_entry}"]\n'
             f'env = {{ CUA_SERVER_URL = "{cua_url}", '
@@ -403,6 +407,12 @@ class CodexDeployer(BaseAgentDeployer):
                 "\n[model_providers.openrouter]\n"
                 'name = "openrouter"\n'
                 f'base_url = "{or_base}"\n'
+                'wire_api = "responses"\n'
+                "requires_openai_auth = false\n"
+                "supports_websockets = false\n"
+                "stream_idle_timeout_ms = 3600000\n"
+                "stream_max_retries = 100\n"
+                "request_max_retries = 100\n"
             )
             # Key source: a literal cfg.api_key (travels with the serialized
             # config — typically `api_key: ${env:ARK_API_KEY}` in the agent
@@ -481,8 +491,76 @@ class CodexDeployer(BaseAgentDeployer):
                 capture_output=True, cwd=str(wd), timeout=15,
             )
 
+        import sys
+
         argv = self._build_argv(cfg)
         env = self._build_env(cfg)
+        t0_wall = time.time()
+        t0 = time.monotonic()
+        proc: subprocess.Popen | None = None
+        cli_job = None
+        linux_tree = None
+        natural_exit: int | None = None
+        terminal_event: str | None = None
+
+        if sys.platform == "linux":
+            try:
+                from ale_run.executors._sandbox_entry import _LinuxProcessTree
+                linux_tree = _LinuxProcessTree()
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("codex: child subreaper unavailable: %s", exc)
+
+        async def _reap_codex_tree(grace_s: float) -> None:
+            if cli_job is not None:
+                try:
+                    await asyncio.to_thread(cli_job.stop)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("codex: Windows Job cleanup warning: %s", exc)
+            elif os.name == "nt":
+                if proc is not None and proc.poll() is None:
+                    try:
+                        await asyncio.to_thread(
+                            subprocess.run,
+                            ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                            stdin=subprocess.DEVNULL,
+                            capture_output=True,
+                            timeout=30,
+                        )
+                    except Exception:  # noqa: BLE001
+                        pass
+            elif proc is not None and hasattr(os, "killpg"):
+                import signal  # POSIX-only
+                try:
+                    os.killpg(proc.pid, signal.SIGTERM)
+                except (ProcessLookupError, OSError):
+                    pass
+                deadline = time.monotonic() + grace_s
+                while time.monotonic() < deadline:
+                    proc.poll()
+                    try:
+                        os.killpg(proc.pid, 0)
+                    except (ProcessLookupError, OSError):
+                        break
+                    await asyncio.sleep(0.05)
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except (ProcessLookupError, OSError):
+                    pass
+            if proc is not None:
+                if proc.poll() is None:
+                    try:
+                        proc.kill()
+                    except (ProcessLookupError, OSError):
+                        pass
+                try:
+                    await asyncio.wait_for(asyncio.to_thread(proc.wait), timeout=10.0)
+                except (asyncio.TimeoutError, OSError):
+                    pass
+            if linux_tree is not None:
+                try:
+                    await asyncio.to_thread(linux_tree.stop)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("codex: Linux process tree cleanup warning: %s", exc)
 
         try:
             if collector is not None:
@@ -494,8 +572,7 @@ class CodexDeployer(BaseAgentDeployer):
             with open(prompt_file, "rb") as pin, \
                  open(transcript_file, "wb") as tout, \
                  open(stderr_log, "wb") as terr:
-                proc = await asyncio.to_thread(
-                    subprocess.Popen,
+                proc = subprocess.Popen(
                     argv,
                     stdin=pin,
                     stdout=tout,
@@ -504,27 +581,80 @@ class CodexDeployer(BaseAgentDeployer):
                     cwd=str(wd),
                     start_new_session=True if hasattr(os, "setsid") else False,
                 )
+            if os.name == "nt":
+                try:
+                    from ale_run.executors._sandbox_entry import _WindowsJob
+                    cli_job = _WindowsJob()
+                    try:
+                        cli_job.assign(proc.pid)
+                    except OSError:
+                        cli_job.stop()
+                        cli_job = None
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("codex: Windows Job setup failed: %s", exc)
+                    cli_job = None
             pid_file.write_text(str(proc.pid), encoding="ascii")
             logger.info("codex: spawned pid=%s", proc.pid)
 
-            try:
-                while proc.poll() is None:
-                    await asyncio.sleep(_POLL_INTERVAL_S)
-            except asyncio.CancelledError:
-                self._terminate_proc_group(proc, force=False)
+            terminal_seen_at: float | None = None
+            last_tx_size = -1
+            while proc.poll() is None:
                 try:
-                    await asyncio.wait_for(
-                        asyncio.to_thread(proc.wait), timeout=_TERM_GRACE_S,
+                    tx_size = transcript_file.stat().st_size
+                except OSError:
+                    tx_size = -1
+                if tx_size != last_tx_size:
+                    last_tx_size = tx_size
+                    ev_type = _codex_terminal_event(transcript_file)
+                    if ev_type is not None:
+                        terminal_event = ev_type
+                        terminal_seen_at = time.monotonic()
+                    else:
+                        terminal_event = None
+                        terminal_seen_at = None
+                if (
+                    terminal_seen_at is not None
+                    and time.monotonic() - terminal_seen_at >= _CODEX_FINAL_EXIT_GRACE_S
+                ):
+                    logger.info(
+                        "codex: %s observed and process still alive after %.0fs; "
+                        "reaping process tree",
+                        terminal_event,
+                        _CODEX_FINAL_EXIT_GRACE_S,
                     )
-                except (asyncio.TimeoutError, asyncio.CancelledError):
-                    self._terminate_proc_group(proc, force=True)
-                raise
+                    break
+                await asyncio.sleep(_POLL_INTERVAL_S)
         finally:
-            if collector is not None:
-                collector.stop()
+            natural_exit = proc.poll() if proc is not None else None
+            reap_grace_s = _TERM_GRACE_S if natural_exit is None else 1.0
+            cleanup = asyncio.create_task(_reap_codex_tree(reap_grace_s))
+            cancelled = False
+            while not cleanup.done():
+                try:
+                    await asyncio.shield(cleanup)
+                except asyncio.CancelledError:
+                    cancelled = True
+            try:
+                cleanup.result()
+            finally:
+                if collector is not None:
+                    collector.stop()
+                try:
+                    _copy_codex_rollouts(wd, since_wall_s=t0_wall - 5.0)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("codex: failed to capture session rollouts: %s", exc)
+            if cancelled:
+                raise asyncio.CancelledError
 
         duration_s = time.monotonic() - t0
-        exit_code = proc.returncode
+        if terminal_event is None:
+            terminal_event = _codex_terminal_event(transcript_file)
+        if natural_exit is not None:
+            exit_code = natural_exit
+        elif terminal_event == "turn.completed":
+            exit_code = 0
+        else:
+            exit_code = proc.returncode
         status = "completed" if exit_code == 0 else "failed"
         error: str | None = None
         if status == "failed":
@@ -627,6 +757,11 @@ class CodexDeployer(BaseAgentDeployer):
                 "(expected 'openrouter' or 'direct')"
             )
 
+        work_dir = self.executor.work_dir if self.executor is not None else None
+        if work_dir:
+            codex_home = os.path.abspath(os.path.join(str(work_dir), ".codex"))
+            os.makedirs(codex_home, exist_ok=True)
+            env["CODEX_HOME"] = codex_home
         env["NO_COLOR"] = "1"
         return env
 
@@ -920,6 +1055,239 @@ class CodexDeployer(BaseAgentDeployer):
                 metrics=metrics,
                 extra={"codex_turn_usage": usage},
             )
+
+
+    @classmethod
+    def token_usage_records(
+        cls,
+        *,
+        work_dir: Path,
+        config: CodexConfig,
+        run_result: AgentRunResult,
+    ) -> list[dict] | None:
+        """Build per-call ledger records from Codex rollouts or transcript."""
+        del run_result
+        from ale_run.base_interface.token_usage import build_record
+
+        model = config.model or None
+        provider = config.provider or None
+
+        def _normalize_codex_usage(raw: dict) -> dict[str, int | None] | None:
+            if not isinstance(raw, dict):
+                return None
+            prompt = raw.get("input_tokens")
+            completion = raw.get("output_tokens")
+            if not isinstance(prompt, int) or isinstance(prompt, bool):
+                return None
+            if not isinstance(completion, int) or isinstance(completion, bool):
+                return None
+            prompt = max(0, prompt)
+            completion = max(0, completion)
+            raw_cw = raw.get("cache_write_input_tokens")
+            cache_write = (
+                max(0, raw_cw)
+                if isinstance(raw_cw, int) and not isinstance(raw_cw, bool)
+                else 0
+            )
+            cache_write = min(cache_write, prompt)
+            raw_cached = raw.get("cached_input_tokens")
+            if raw_cached is None:
+                details = raw.get("input_tokens_details")
+                if isinstance(details, dict):
+                    raw_cached = details.get("cached_tokens")
+            cached = (
+                max(0, raw_cached)
+                if isinstance(raw_cached, int) and not isinstance(raw_cached, bool)
+                else 0
+            )
+            cached = min(cached, prompt - cache_write)
+            raw_reason = raw.get("reasoning_output_tokens")
+            if raw_reason is None:
+                out_details = raw.get("output_tokens_details")
+                if isinstance(out_details, dict):
+                    raw_reason = out_details.get("reasoning_tokens")
+            if isinstance(raw_reason, int) and not isinstance(raw_reason, bool):
+                reasoning: int | None = min(max(0, raw_reason), completion)
+                response: int | None = completion - reasoning
+            else:
+                reasoning = None
+                response = None
+            return {
+                "prompt_tokens": prompt,
+                "cached_tokens": cached,
+                "cache_write_tokens": cache_write,
+                "uncached_prompt_tokens": prompt - cached - cache_write,
+                "completion_tokens": completion,
+                "reasoning_tokens": reasoning,
+                "response_tokens": response,
+            }
+
+        root_thread_id: str | None = None
+        transcript_file = work_dir / "transcript.jsonl"
+        if transcript_file.is_file():
+            try:
+                raw_tx = transcript_file.read_text(encoding="utf-8", errors="replace")
+                if raw_tx.startswith("\ufeff"):
+                    raw_tx = raw_tx[1:]
+                for line in raw_tx.splitlines():
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        ev = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if isinstance(ev, dict) and ev.get("type") == "thread.started":
+                        tid = ev.get("thread_id")
+                        if isinstance(tid, str) and tid:
+                            root_thread_id = tid
+                            break
+            except OSError:
+                pass
+
+        records: list[dict] = []
+        sessions_dir = work_dir / "codex_sessions"
+        rollout_files = sorted(sessions_dir.glob("rollout-*.jsonl")) if sessions_dir.is_dir() else []
+        for rollout_path in rollout_files:
+            role = (
+                "agent"
+                if (not root_thread_id or root_thread_id in rollout_path.name)
+                else "subagent"
+            )
+            prev_total_sig = None
+            try:
+                text = rollout_path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            for line in text.splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    ev = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(ev, dict) or ev.get("type") != "event_msg":
+                    continue
+                payload = ev.get("payload")
+                if not isinstance(payload, dict) or payload.get("type") != "token_count":
+                    continue
+                info = payload.get("info")
+                if not isinstance(info, dict):
+                    continue
+                total = info.get("total_token_usage")
+                last = info.get("last_token_usage")
+                if not isinstance(total, dict) or not isinstance(last, dict):
+                    continue
+                total_sig = (
+                    total.get("input_tokens"),
+                    total.get("cached_input_tokens"),
+                    total.get("cache_write_input_tokens"),
+                    total.get("output_tokens"),
+                    total.get("reasoning_output_tokens"),
+                    total.get("total_tokens"),
+                )
+                if total_sig == prev_total_sig:
+                    continue
+                prev_total_sig = total_sig
+                normalized = _normalize_codex_usage(last)
+                if normalized is None:
+                    continue
+                records.append(build_record(
+                    role=role,
+                    model=model,
+                    provider=provider,
+                    api="responses",
+                    started_at=ev.get("timestamp") if isinstance(ev.get("timestamp"), str) else None,
+                    usage=normalized,
+                    raw_usage=last,
+                ))
+
+        if records:
+            return records
+
+        if not transcript_file.is_file():
+            return None
+        try:
+            raw_tx = transcript_file.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return None
+        if raw_tx.startswith("\ufeff"):
+            raw_tx = raw_tx[1:]
+        for line in raw_tx.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                ev = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(ev, dict) or ev.get("type") != "turn.completed":
+                continue
+            raw_usage = ev.get("usage")
+            normalized = _normalize_codex_usage(raw_usage) if isinstance(raw_usage, dict) else None
+            if normalized is None:
+                continue
+            records.append(build_record(
+                role="agent",
+                model=model,
+                provider=provider,
+                api="responses",
+                usage=normalized,
+                raw_usage=raw_usage,
+            ))
+        return records or None
+
+
+_CODEX_FINAL_EXIT_GRACE_S = 15.0
+
+
+def _codex_terminal_event(transcript_file: Path) -> str | None:
+    try:
+        size = transcript_file.stat().st_size
+        if size <= 0:
+            return None
+        with open(transcript_file, "rb") as fh:
+            if size > 65536:
+                fh.seek(size - 65536)
+            tail = fh.read().decode("utf-8", errors="replace")
+    except OSError:
+        return None
+    if tail.startswith("\ufeff"):
+        tail = tail[1:]
+    for line in reversed(tail.splitlines()):
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            ev = json.loads(line)
+        except json.JSONDecodeError:
+            return None
+        if isinstance(ev, dict):
+            etype = ev.get("type")
+            if etype in ("turn.completed", "turn.failed"):
+                return etype
+        return None
+    return None
+
+
+def _copy_codex_rollouts(work_dir: Path, *, since_wall_s: float) -> None:
+    sessions_root = work_dir / ".codex" / "sessions"
+    if not sessions_root.is_dir():
+        return
+    dst_dir = work_dir / "codex_sessions"
+    copied = 0
+    for src in sorted(sessions_root.rglob("rollout-*.jsonl")):
+        try:
+            if not src.is_file() or src.stat().st_mtime < since_wall_s:
+                continue
+            dst_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst_dir / src.name)
+            copied += 1
+        except OSError as exc:
+            logger.debug("codex: skipping rollout %s: %s", src, exc)
+    if copied:
+        logger.info("codex: captured %d session rollout file(s)", copied)
 
 
 def _diagnose_failure(stderr_log: Path, transcript: Path, exit_code: int | None) -> str:

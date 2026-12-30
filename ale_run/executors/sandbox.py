@@ -64,6 +64,7 @@ logger = logging.getLogger(__name__)
 _GATHER_EXCLUDE_DIRS = frozenset({
     "__pycache__", "node_modules", ".git", ".venv", "venv",
     "site-packages", ".conda", ".cache", ".mypy_cache", ".pytest_cache",
+    "_agy_stage",
 })
 _GATHER_MAX_FILES = 5000
 _GATHER_DEADLINE_S = 300.0
@@ -220,6 +221,16 @@ class SandboxExecutor(BaseExecutor):
 
         # 2. Make sure work_dir exists on sandbox
         await sb.mkdir(self.work_dir)
+
+        if deployer_cls.__name__ == "AntigravityCliDeployer":
+            try:
+                await self._stage_custom_agy_cli()
+            except Exception as e:                                      # noqa: BLE001
+                logger.exception("stage_custom_agy_cli failed")
+                return AgentRunResult(
+                    status="failed",
+                    error=f"stage_custom_agy_cli: {type(e).__name__}: {e}",
+                )
 
         # 3. Reset stale state from any prior attempt (best-effort)
         await sb.rm([
@@ -591,6 +602,246 @@ class SandboxExecutor(BaseExecutor):
             parent = remote_path.rsplit(sep, 1)[0]
             await sandbox.mkdir(parent)
             await sandbox.write_file(remote_path, data)
+
+    async def _stage_custom_agy_cli(self) -> None:
+        """Stage host /opt/antigravity-cli/{agy.gz,agy.exe.gz} onto guest VMs."""
+        import asyncio as _asyncio
+        import base64 as _b64
+        import hashlib as _hashlib
+        import http.server as _http_server
+        import os as _os
+        import secrets as _secrets
+        import subprocess as _sp
+        import threading as _threading
+        import urllib.parse as _urlparse
+
+        sb = self.sandbox
+        agy_bundle_dir = (
+            _os.environ.get("ALE_CUSTOM_AGY_DIR") or "/opt/antigravity-cli"
+        )
+        local_gz = Path(
+            _os.path.join(
+                agy_bundle_dir, "agy.gz" if sb.is_linux else "agy.exe.gz"
+            )
+        )
+        if not local_gz.is_file():
+            return
+
+        gz_sha = _hashlib.sha256()
+        with local_gz.open("rb") as f:
+            for blk in iter(lambda: f.read(1024 * 1024), b""):
+                gz_sha.update(blk)
+        expected_sha = gz_sha.hexdigest()
+        gz_size = local_gz.stat().st_size
+
+        def _guest_py_cmd(py_src: str) -> str:
+            encoded = _b64.b64encode(py_src.encode("utf-8")).decode("ascii")
+            if sb.is_linux:
+                return (
+                    f"{shlex.quote(sb.python)} -B -c "
+                    f"{shlex.quote(f'import base64;exec(base64.b64decode({encoded!r}))')}"
+                )
+            return _sp.list2cmdline(
+                [sb.python, "-B", "-c", f"import base64;exec(base64.b64decode('{encoded}'))"]
+            )
+
+        probe_py = f"""import os, pathlib, sys
+home = os.path.expanduser("~")
+if {not sb.is_linux!r}:
+    lad = os.environ.get("LOCALAPPDATA") or os.path.join(home, "AppData", "Local")
+    target = pathlib.Path(lad) / "agy" / "bin" / "agy.exe"
+else:
+    target = pathlib.Path(home) / ".local" / "bin" / "agy"
+stamp = pathlib.Path(str(target) + ".gz_sha256")
+if target.is_file() and target.stat().st_size > 0 and stamp.is_file():
+    if stamp.read_text(encoding="ascii", errors="ignore").strip() == {expected_sha!r}:
+        print("CACHED")
+        sys.exit(0)
+print("MISS")
+"""
+        probe_res = await sb.run_command(_guest_py_cmd(probe_py), timeout=30)
+        if probe_res.returncode == 0 and "CACHED" in (probe_res.stdout or ""):
+            logger.info("sandbox: custom agy CLI already cached on guest VM")
+            return
+
+        sep = "/" if sb.is_linux else "\\"
+        stage_dir = f"{self.work_dir.rstrip(sep)}{sep}_agy_stage"
+
+        guest_install_tail = f"""actual = h.hexdigest()
+if actual != {expected_sha!r}:
+    raise RuntimeError(f"staged agy.gz sha256 mismatch: {{actual}} != {expected_sha!r}")
+tmp_bin = pathlib.Path(str(target) + ".new")
+with gzip.open(gz_tmp, "rb") as gzf, tmp_bin.open("wb") as bf:
+    shutil.copyfileobj(gzf, bf, length=1024 * 1024)
+tmp_bin.chmod(0o755)
+os.replace(tmp_bin, target)
+pathlib.Path(str(target) + ".gz_sha256").write_text(actual, encoding="ascii")
+shutil.rmtree(stage, ignore_errors=True)
+print("STAGED", str(target), target.stat().st_size)
+"""
+
+        # Fast path: serve the bundle directly over the local/internal network
+        # from the host (using ALE_STAGE_HOST_URL), avoiding multi-minute
+        # base64 uploads through cua-server. Falls back automatically when a
+        # firewall blocks ephemeral ports.
+        proxy_url = _os.environ.get("ALE_STAGE_HOST_URL", "").strip()
+        batch_host = _urlparse.urlparse(proxy_url).hostname or ""
+        if batch_host and batch_host not in ("localhost", "127.0.0.1", "::1"):
+            served_path = f"/{_secrets.token_urlsafe(24)}/bundle.gz"
+
+            class _BundleHandler(_http_server.BaseHTTPRequestHandler):
+                timeout = 15
+
+                def do_GET(self):  # noqa: N802
+                    if self.path != served_path:
+                        self.send_error(404)
+                        return
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/gzip")
+                    self.send_header("Content-Length", str(gz_size))
+                    self.end_headers()
+                    with local_gz.open("rb") as src_f:
+                        for blk in iter(lambda: src_f.read(1024 * 1024), b""):
+                            self.wfile.write(blk)
+
+                def log_message(self, format, *args):  # noqa: A002
+                    del format, args
+
+            server = None
+            srv_started = False
+            try:
+                server = _http_server.ThreadingHTTPServer(
+                    ("0.0.0.0", 0), _BundleHandler
+                )
+                server.daemon_threads = True
+                server.block_on_close = False
+                port = server.server_address[1]
+                srv_thread = _threading.Thread(
+                    target=server.serve_forever, daemon=True
+                )
+                srv_thread.start()
+                srv_started = True
+                url_host = f"[{batch_host}]" if ":" in batch_host else batch_host
+                bundle_url = f"http://{url_host}:{port}{served_path}"
+                http_stage_py = (
+                    f"""import gzip, hashlib, os, pathlib, shutil, urllib.request
+stage = pathlib.Path({stage_dir!r})
+shutil.rmtree(stage, ignore_errors=True)
+stage.mkdir(parents=True, exist_ok=True)
+home = os.path.expanduser("~")
+if {not sb.is_linux!r}:
+    lad = os.environ.get("LOCALAPPDATA") or os.path.join(home, "AppData", "Local")
+    target = pathlib.Path(lad) / "agy" / "bin" / "agy.exe"
+else:
+    target = pathlib.Path(home) / ".local" / "bin" / "agy"
+target.parent.mkdir(parents=True, exist_ok=True)
+gz_tmp = stage / "assembled.gz"
+h = hashlib.sha256()
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({{}}))
+with opener.open({bundle_url!r}, timeout=15) as resp, gz_tmp.open("wb") as out_f:
+    while True:
+        blk = resp.read(1024 * 1024)
+        if not blk:
+            break
+        h.update(blk)
+        out_f.write(blk)
+"""
+                    + guest_install_tail
+                )
+                http_res = await sb.run_command(
+                    _guest_py_cmd(http_stage_py), timeout=180
+                )
+                if http_res.returncode == 0 and "STAGED " in (
+                    http_res.stdout or ""
+                ):
+                    logger.info(
+                        "sandbox: staged custom agy CLI via HTTP: %s",
+                        (http_res.stdout or "").strip(),
+                    )
+                    return
+                logger.warning(
+                    "sandbox: HTTP custom agy staging fell back to cua upload"
+                    " (rc=%s, stderr=%s)",
+                    http_res.returncode,
+                    (http_res.stderr or http_res.stdout or "").strip()[:200],
+                )
+            except Exception as http_exc:  # noqa: BLE001
+                logger.warning(
+                    "sandbox: HTTP custom agy staging unavailable (%s);"
+                    " falling back to cua upload",
+                    http_exc,
+                )
+            finally:
+                if server is not None:
+                    if srv_started:
+                        await _asyncio.to_thread(server.shutdown)
+                    await _asyncio.to_thread(server.server_close)
+
+        # Fallback: upload base64 text chunks concurrently through cua-server
+        # (avoids per-chunk shell/PowerShell base64 decode spawns) and decode
+        # once inside unpack_py.
+        await sb.rm([stage_dir])
+        await sb.mkdir(stage_dir)
+
+        chunk_bytes = 8 * 1024 * 1024
+        encoded_parts: list[tuple[str, str]] = []
+        idx = 0
+        with local_gz.open("rb") as f:
+            while True:
+                chunk = f.read(chunk_bytes)
+                if not chunk:
+                    break
+                part_path = f"{stage_dir}{sep}part_{idx:03d}.b64"
+                encoded_parts.append(
+                    (part_path, _b64.b64encode(chunk).decode("ascii"))
+                )
+                idx += 1
+
+        sem = _asyncio.Semaphore(4)
+
+        async def _upload_part(path: str, payload: str) -> None:
+            async with sem:
+                await sb.write_file(path, payload)
+
+        await _asyncio.gather(
+            *(_upload_part(path, payload) for path, payload in encoded_parts)
+        )
+
+        unpack_py = (
+            f"""import base64, gzip, hashlib, os, pathlib, shutil
+stage = pathlib.Path({stage_dir!r})
+home = os.path.expanduser("~")
+if {not sb.is_linux!r}:
+    lad = os.environ.get("LOCALAPPDATA") or os.path.join(home, "AppData", "Local")
+    target = pathlib.Path(lad) / "agy" / "bin" / "agy.exe"
+else:
+    target = pathlib.Path(home) / ".local" / "bin" / "agy"
+target.parent.mkdir(parents=True, exist_ok=True)
+gz_tmp = stage / "assembled.gz"
+h = hashlib.sha256()
+parts = sorted(stage.glob("part_*.b64"))
+if not parts:
+    raise RuntimeError("no staged part_*.b64 chunks found")
+with gz_tmp.open("wb") as out_f:
+    for p in parts:
+        data = base64.b64decode(p.read_bytes())
+        h.update(data)
+        out_f.write(data)
+        p.unlink()
+"""
+            + guest_install_tail
+        )
+        unpack_res = await sb.run_command(_guest_py_cmd(unpack_py), timeout=180)
+        if unpack_res.returncode != 0:
+            raise RuntimeError(
+                f"custom agy unpack failed rc={unpack_res.returncode}: "
+                f"{(unpack_res.stderr or unpack_res.stdout or '').strip()[:400]}"
+            )
+        logger.info(
+            "sandbox: staged custom agy CLI (%d chunks): %s",
+            idx,
+            (unpack_res.stdout or "").strip(),
+        )
 
     async def _stage_guest_agy_screenshots(self) -> None:
         """Best-effort host-side fallback to stage agy step media after stop_deployer."""

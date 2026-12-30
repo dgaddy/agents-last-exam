@@ -72,9 +72,9 @@ _EAGER_CUA_TOOL_NAMES: tuple[str, ...] = (
 
 _ALE_AGY_GLOBAL_RULES = """# Sandbox Environment & Execution Guidelines
 
-1. **Offline Sandbox Environment**:
-   - This VM has no outbound public internet access (`pip install`, `npm install`, `apt-get`, `curl`/`wget` to external domains will fail or time out).
-   - Rely on pre-installed system packages, local Python/Node environments, local wheels/archives, and files already present on disk.
+1. **Web Fetching (`mcp_web_fetch`)**:
+   - `mcp_web_fetch` is pre-loaded and directly callable to fetch and extract readable Markdown or text from public HTTP(S) URLs (such as documentation, tutorials, papers, or reference files) without browser automation.
+   - Standard shell tools (`curl`, `wget`, `pip`/`uv`) are also available in `run_command` when downloading files or packages.
 
 2. **Desktop GUI Interaction & Persistent GUI Applications (`mcp_cua_*`)**:
    - All desktop GUI tools (`mcp_cua_screenshot`, `mcp_cua_launch_app`, `mcp_cua_click`, `mcp_cua_type`, `mcp_cua_key`, `mcp_cua_scroll`, `mcp_cua_drag`, etc.) are pre-loaded and directly callable.
@@ -466,6 +466,13 @@ class AntigravityCliDeployer(BaseAgentDeployer):
                 "env": cua_env,
                 "tools": {name: {"eager": True} for name in _EAGER_CUA_TOOL_NAMES},
             },
+            "web": {
+                "command": sandbox.node,
+                "args": [
+                    self._join(sandbox.mcp_server_dir, "src", "web-fetch-mcp.js", is_linux=sandbox.is_linux)
+                ],
+                "tools": {"fetch": {"eager": True}},
+            },
         }
         # agy >= 1.1 reads CLI policy from its own app-data directory. Keep the
         # permission mode explicit even though launch also passes the one-run
@@ -598,7 +605,7 @@ class AntigravityCliDeployer(BaseAgentDeployer):
         cfg: AntigravityCliConfig = self.config  # type: ignore[assignment]
         argv = [self._agy_path, f"--gemini_dir={self._gemini_dir}", "models"]
         env = self._without_credential_transport(os.environ.copy())
-        env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "1"
+        env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
         if cfg.provider == "gemini":
             self._apply_gemini_provider_env(cfg, env)
         try:
@@ -757,7 +764,7 @@ class AntigravityCliDeployer(BaseAgentDeployer):
             env[k] = v
         env["NO_COLOR"] = "1"
         env["TERM"] = "dumb"
-        env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "1"
+        env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
         env["GEMINI_CLI_TRUST_WORKSPACE"] = "true"
         # The OAuth credential reaches agy via the file written in install(), NOT
         # the env. Strip the transport vars so the long-lived refresh token never
@@ -1001,6 +1008,7 @@ class AntigravityCliDeployer(BaseAgentDeployer):
             or env.get("GOOGLE_API_KEY")
             or "unused"
         )
+        env.pop("GOOGLE_API_KEY", None)
         if cfg.base_url:
             env["GOOGLE_GEMINI_BASE_URL"] = cfg.base_url
             proxy_host = urllib.parse.urlparse(cfg.base_url).hostname or ""
